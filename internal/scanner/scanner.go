@@ -117,8 +117,8 @@ func (s *Scanner) Scan(ctx context.Context, playlist *parser.M3UPlaylist,
 				var fallbackUA string
 
 				if s.userAgent != "" {
-					ok, responseTime, err = ffprobe.CheckAvailability(ch.URL, s.timeout)
-					// We only use the explicitly provided UA if one is provided
+					// 显式配置的 UA 必须透传给快检，否则配置形同虚设
+					ok, responseTime, err = ffprobe.CheckAvailability(ch.URL, s.timeout, s.userAgent)
 				} else {
 					ok, responseTime, err, fallbackUA = ffprobe.CheckAvailabilityWithRetry(ch.URL, s.timeout)
 				}
@@ -130,6 +130,7 @@ func (s *Scanner) Scan(ctx context.Context, playlist *parser.M3UPlaylist,
 				}
 				if err != nil {
 					streamInfo.Error = err.Error()
+					streamInfo.ErrorType = ffprobe.ClassifyError(err)
 				}
 			} else {
 				if s.userAgent != "" {

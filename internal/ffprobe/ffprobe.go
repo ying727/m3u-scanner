@@ -15,18 +15,28 @@ import (
 	"time"
 )
 
+const defaultConcurrency = 20
+
 var (
 	ffprobePath     string
 	ffprobePathOnce sync.Once
 	// 全局信号量控制 ffprobe/ffmpeg 并发数
 	globalSemaphore chan struct{}
 	semaphoreMu     sync.Mutex
+
+	availMu        sync.Mutex
+	availState     bool
+	availCheckedAt time.Time
 )
 
-// InitConcurrency 初始化全局并发控制，可重复调用以更新并发数
+const ffprobeAvailabilityTTL = 30 * time.Second
+
+// InitConcurrency 初始化全局并发控制，可重复调用以更新并发数。
+// 重新创建信号量不会影响已持有的令牌：acquire 返回的释放闭包
+// 绑定获取时的那个 channel，令牌总是归还给原处。
 func InitConcurrency(maxConcurrency int) {
 	if maxConcurrency <= 0 {
-		maxConcurrency = 20
+		maxConcurrency = defaultConcurrency
 	}
 	semaphoreMu.Lock()
 	if globalSemaphore == nil || cap(globalSemaphore) != maxConcurrency {
@@ -35,50 +45,45 @@ func InitConcurrency(maxConcurrency int) {
 	semaphoreMu.Unlock()
 }
 
-// acquireSemaphore 获取信号量
-func acquireSemaphore(ctx context.Context) bool {
+// acquireSemaphore 获取信号量。成功时返回与本次获取绑定的释放函数，
+// 释放总是作用于同一个 channel，避免 InitConcurrency 换新 channel 后
+// 令牌跨 channel 释放造成的死锁与计数错乱。
+func acquireSemaphore(ctx context.Context) (func(), bool) {
 	semaphoreMu.Lock()
+	if globalSemaphore == nil {
+		globalSemaphore = make(chan struct{}, defaultConcurrency)
+	}
 	sem := globalSemaphore
 	semaphoreMu.Unlock()
-	if sem == nil {
-		InitConcurrency(20)
-		sem = globalSemaphore
-	}
+
 	select {
 	case sem <- struct{}{}:
-		return true
+		release := func() { <-sem }
+		return release, true
 	case <-ctx.Done():
-		return false
+		return nil, false
 	}
 }
 
-// releaseSemaphore 释放信号量
-func releaseSemaphore() {
-	semaphoreMu.Lock()
-	sem := globalSemaphore
-	semaphoreMu.Unlock()
-	if sem != nil {
-		<-sem
-	}
-}
-
-// AcquireSemaphore 导出的信号量获取函数，供server.go使用
-func AcquireSemaphore(ctx context.Context) bool {
+// AcquireSemaphore acquires a slot from the global ffprobe/ffmpeg semaphore.
+func AcquireSemaphore(ctx context.Context) (func(), bool) {
 	return acquireSemaphore(ctx)
 }
 
-// ReleaseSemaphore 导出的信号量释放函数，供server.go使用
-func ReleaseSemaphore() {
-	releaseSemaphore()
-}
-
 // getFFprobePath finds ffprobe executable
-// Priority: 1. Same directory as exe  2. PATH
+// Priority: 1. M3U_SCANNER_FFPROBE env  2. Same dir as exe  3. CWD  4. PATH
 func getFFprobePath() string {
 	ffprobePathOnce.Do(func() {
 		name := "ffprobe"
 		if runtime.GOOS == "windows" {
 			name = "ffprobe.exe"
+		}
+		// Explicit environment override wins.
+		if envPath := os.Getenv("M3U_SCANNER_FFPROBE"); envPath != "" {
+			if _, err := os.Stat(envPath); err == nil {
+				ffprobePath = envPath
+				return
+			}
 		}
 		// Check beside the executable first. Release packages should keep
 		// ffprobe next to the scanner binary.
@@ -224,10 +229,11 @@ func ProbeWithUA(url string, timeout time.Duration, userAgent string) *StreamInf
 	defer cancel()
 
 	// 控制 ffprobe 进程并发
-	if !acquireSemaphore(ctx) {
+	release, ok := acquireSemaphore(ctx)
+	if !ok {
 		return &StreamInfo{Error: "cancelled"}
 	}
-	defer releaseSemaphore()
+	defer release()
 
 	start := time.Now()
 	info := &StreamInfo{}
@@ -274,7 +280,7 @@ func ProbeWithUA(url string, timeout time.Duration, userAgent string) *StreamInf
 
 	info.Available = true
 	info.Format = parseFormat(probeOutput.Format)
-	info.VideoStreams, info.AudioStreams = parseStreams(probeOutput.Streams, nil, info.Format)
+	info.VideoStreams, info.AudioStreams = parseStreams(probeOutput.Streams, info.Format)
 
 	// 第二步：通过采样packets计算码率和判断CBR/VBR模式
 	if ctx.Err() == nil {
@@ -403,12 +409,6 @@ func calcBitrateFromPacketsWithUA(ctx context.Context, url string, info *StreamI
 	}
 }
 
-// calcBitrateFromPackets 通过采样packets计算码率 (deprecated, use calcBitrateFromPacketsWithUA instead)
-// 调用者 Probe() 已持有信号量，此处不再获取
-func calcBitrateFromPackets(ctx context.Context, url string, info *StreamInfo) {
-	calcBitrateFromPacketsWithUA(ctx, url, info, "")
-}
-
 // UserAgents for retry logic
 var fallbackUserAgents = []string{
 	"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36",
@@ -416,21 +416,34 @@ var fallbackUserAgents = []string{
 	"AppleCoreMedia/1.0.0.19A346 (Apple TV; U; CPU OS 15_0 like Mac OS X; en_us)",
 }
 
-// CheckAvailability performs a quick availability check without full probing
-func CheckAvailability(url string, timeout time.Duration) (bool, time.Duration, error) {
+// CheckAvailability performs a quick availability check without full probing.
+// It also honors the global ffprobe process semaphore and an optional
+// User-Agent, so quick scans stay bounded and respect the configured UA.
+func CheckAvailability(url string, timeout time.Duration, userAgent string) (bool, time.Duration, error) {
 	if !IsFFprobeAvailable() {
 		return false, 0, fmt.Errorf("ffprobe executable not found (set M3U_SCANNER_FFPROBE or install ffprobe)")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
+	release, ok := acquireSemaphore(ctx)
+	if !ok {
+		return false, 0, ctx.Err()
+	}
+	defer release()
+
 	start := time.Now()
-	cmd := exec.CommandContext(ctx, getFFprobePath(),
+	args := []string{
 		"-v", "quiet",
 		"-analyzeduration", "1000000", // 1 second
 		"-probesize", "1000000",
-		url,
-	)
+	}
+	if userAgent != "" {
+		args = append(args, "-user_agent", userAgent)
+	}
+	args = append(args, url)
+
+	cmd := exec.CommandContext(ctx, getFFprobePath(), args...)
 
 	err := cmd.Run()
 	elapsed := time.Since(start)
@@ -444,7 +457,7 @@ func CheckAvailability(url string, timeout time.Duration) (bool, time.Duration, 
 
 // CheckAvailabilityWithRetry performs a quick availability check with fallback user agents on failure
 func CheckAvailabilityWithRetry(url string, timeout time.Duration) (bool, time.Duration, error, string) {
-	ok, elapsed, err := CheckAvailability(url, timeout)
+	ok, elapsed, err := CheckAvailability(url, timeout, "")
 	if ok {
 		return ok, elapsed, err, ""
 	}
@@ -452,20 +465,8 @@ func CheckAvailabilityWithRetry(url string, timeout time.Duration) (bool, time.D
 	// Retry with fallback UAs
 	start := time.Now()
 	for _, ua := range fallbackUserAgents {
-		ctx, cancel := context.WithTimeout(context.Background(), timeout)
-
-		cmd := exec.CommandContext(ctx, getFFprobePath(),
-			"-v", "quiet",
-			"-analyzeduration", "1000000", // 1 second
-			"-probesize", "1000000",
-			"-user_agent", ua,
-			url,
-		)
-
-		err := cmd.Run()
-		cancel()
-
-		if err == nil {
+		okUA, _, _ := CheckAvailability(url, timeout, ua)
+		if okUA {
 			return true, time.Since(start), nil, ua
 		}
 	}
@@ -529,7 +530,7 @@ func parseFormat(f ffprobeFormat) *FormatInfo {
 	return format
 }
 
-func parseStreams(streams []ffprobeStream, packets []ffprobePacket, formatInfo *FormatInfo) ([]VideoStream, []AudioStream) {
+func parseStreams(streams []ffprobeStream, formatInfo *FormatInfo) ([]VideoStream, []AudioStream) {
 	var videoStreams []VideoStream
 	var audioStreams []AudioStream
 
@@ -606,10 +607,19 @@ func parseFrameRate(rate string) float64 {
 	return 0
 }
 
-// IsFFprobeAvailable checks if ffprobe is installed and accessible
+// IsFFprobeAvailable checks if ffprobe is installed and accessible.
+// The -version probe result is cached briefly so frequent status polling
+// does not spawn a ffprobe process on every request.
 func IsFFprobeAvailable() bool {
-	cmd := exec.Command(getFFprobePath(), "-version")
-	return cmd.Run() == nil
+	availMu.Lock()
+	defer availMu.Unlock()
+	now := time.Now()
+	if !availCheckedAt.IsZero() && now.Sub(availCheckedAt) < ffprobeAvailabilityTTL {
+		return availState
+	}
+	availState = exec.Command(getFFprobePath(), "-version").Run() == nil
+	availCheckedAt = now
+	return availState
 }
 
 // GetFFprobePath returns the path being used for ffprobe (for debugging)

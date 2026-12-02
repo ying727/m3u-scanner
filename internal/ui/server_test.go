@@ -1,7 +1,6 @@
 package ui
 
-// 给 web 接口补的接口测试：直接调 s.handler()，不占端口也不弹浏览器。
-// 只覆盖"不用真发网络请求"的路径（比如 load-url 只测到 URL 校验那一步）。
+// Offline HTTP handler tests via httptest.
 
 import (
 	"bytes"
@@ -9,8 +8,12 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
+
+	"m3u-scanner/internal/epg"
+	"m3u-scanner/internal/ffprobe"
 )
 
 const testM3U = `#EXTM3U
@@ -314,5 +317,207 @@ func TestExportEmpty(t *testing.T) {
 	}
 	if !strings.HasPrefix(rr.Body.String(), "#EXTM3U") {
 		t.Errorf("body 应该以 #EXTM3U 开头, 实际 %q", rr.Body.String())
+	}
+}
+
+// Security & Origin checks
+
+func TestScanSingleRejectsPrivateURL(t *testing.T) {
+	s := NewServer()
+	rr := postJSON(t, s, "/api/scan/single", `{"url":"http://127.0.0.1:9999/live"}`)
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("期望 400, 实际 %d, body=%q", rr.Code, rr.Body.String())
+	}
+}
+
+func TestScanSingleRejectsNonHTTP(t *testing.T) {
+	s := NewServer()
+	for _, raw := range []string{"ftp://example.com/live", "file:///C:/Windows/system.ini"} {
+		payload, _ := json.Marshal(map[string]string{"url": raw})
+		rr := postJSON(t, s, "/api/scan/single", string(payload))
+		if rr.Code != http.StatusBadRequest {
+			t.Fatalf("url=%q 期望 400, 实际 %d", raw, rr.Code)
+		}
+	}
+}
+
+// /api/play 只放行公网 http/https（只测被拒路径，避免真的拉起播放器）。
+func TestPlayRejectsPrivateAndNonHTTP(t *testing.T) {
+	s := NewServer()
+	for _, raw := range []string{
+		"http://127.0.0.1/live",
+		"http://192.168.1.1/live",
+		"file:///C:/Windows/system.ini",
+		"ftp://example.com/live",
+	} {
+		q := "http://example.com/api/play?url=" + url.QueryEscape(raw)
+		rr := doAPI(t, s, http.MethodGet, q, nil, "")
+		if rr.Code != http.StatusBadRequest {
+			t.Fatalf("url=%q 期望 400, 实际 %d", raw, rr.Code)
+		}
+	}
+}
+
+// 跨站 Origin 请求应返回 403
+func TestCrossOriginRejected(t *testing.T) {
+	s := NewServer()
+	req := httptest.NewRequest(http.MethodPost, "/api/settings", strings.NewReader(`{"concurrency":5}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Origin", "http://evil.example.com")
+	rr := httptest.NewRecorder()
+	s.handler().ServeHTTP(rr, req)
+	if rr.Code != http.StatusForbidden {
+		t.Fatalf("期望 403, 实际 %d, body=%q", rr.Code, rr.Body.String())
+	}
+}
+
+// Origin: null 同样返回 403
+func TestNullOriginRejected(t *testing.T) {
+	s := NewServer()
+	req := httptest.NewRequest(http.MethodPost, "/api/settings", strings.NewReader(`{"concurrency":5}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Origin", "null")
+	rr := httptest.NewRecorder()
+	s.handler().ServeHTTP(rr, req)
+	if rr.Code != http.StatusForbidden {
+		t.Fatalf("期望 403, 实际 %d", rr.Code)
+	}
+}
+
+// 同源 Origin 应放行（httptest.NewRequest 默认 Host=example.com）。
+func TestSameOriginAllowed(t *testing.T) {
+	s := NewServer()
+	req := httptest.NewRequest(http.MethodPost, "/api/settings", strings.NewReader(`{"concurrency":5}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Origin", "http://example.com")
+	rr := httptest.NewRecorder()
+	s.handler().ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("期望 200, 实际 %d, body=%q", rr.Code, rr.Body.String())
+	}
+}
+
+// 不带 Origin 的请求正常放行
+func TestNoOriginAllowed(t *testing.T) {
+	s := NewServer()
+	rr := doAPI(t, s, http.MethodGet, "/api/status", nil, "")
+	if rr.Code != http.StatusOK {
+		t.Fatalf("期望 200, 实际 %d", rr.Code)
+	}
+}
+
+// Duplicate URL & state reset
+
+const dupURLM3U = `#EXTM3U
+#EXTINF:-1,频道甲
+http://example.com/same.m3u8
+#EXTINF:-1,频道乙
+http://example.com/same.m3u8
+`
+
+// results 与 playlist 按索引对齐，改第二个同名 URL 频道只更新它自己
+func TestRenameUpdatesOwnDuplicateURLRow(t *testing.T) {
+	s := NewServer()
+	if rr := uploadFile(t, s, "dup.m3u", dupURLM3U); rr.Code != http.StatusOK {
+		t.Fatalf("上传失败: %d, body=%q", rr.Code, rr.Body.String())
+	}
+
+	// 只改第二个频道的名字（“频道乙”是“频道乙”独有的子串，不会命中“频道甲”）
+	rr := postJSON(t, s, "/api/rename", `{"find":"乙","replace":"二"}`)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("期望 200, 实际 %d, body=%q", rr.Code, rr.Body.String())
+	}
+	if m := decodeBody(t, rr); m["count"] != float64(1) {
+		t.Fatalf("期望改名 1 条, 实际 %v", m["count"])
+	}
+
+	rr = doAPI(t, s, http.MethodGet, "/api/results", nil, "")
+	results, ok := decodeBody(t, rr)["results"].([]interface{})
+	if !ok || len(results) != 2 {
+		t.Fatalf("期望 2 行结果, 实际 %v", results)
+	}
+	row0 := results[0].(map[string]interface{})["channel"].(map[string]interface{})["name"]
+	row1 := results[1].(map[string]interface{})["channel"].(map[string]interface{})["name"]
+	if row0 != "频道甲" {
+		t.Errorf("第 0 行不应被波及, 实际 %v", row0)
+	}
+	if row1 != "频道二" {
+		t.Errorf("第 1 行应改名为 频道二, 实际 %v", row1)
+	}
+}
+
+// 同名子串出现在两个频道时，两行的名字都要同步。
+func TestRenameBothDuplicateURLRows(t *testing.T) {
+	s := NewServer()
+	if rr := uploadFile(t, s, "dup.m3u", dupURLM3U); rr.Code != http.StatusOK {
+		t.Fatalf("上传失败: %d, body=%q", rr.Code, rr.Body.String())
+	}
+
+	rr := postJSON(t, s, "/api/rename", `{"find":"频道","replace":"电视"}`)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("期望 200, 实际 %d", rr.Code)
+	}
+	if m := decodeBody(t, rr); m["count"] != float64(2) {
+		t.Fatalf("期望改名 2 条, 实际 %v", m["count"])
+	}
+
+	rr = doAPI(t, s, http.MethodGet, "/api/results", nil, "")
+	results := decodeBody(t, rr)["results"].([]interface{})
+	for i, row := range results {
+		name := row.(map[string]interface{})["channel"].(map[string]interface{})["name"]
+		if name != "电视甲" && name != "电视乙" {
+			t.Errorf("第 %d 行应改名为 电视甲/电视乙, 实际 %v", i, name)
+		}
+	}
+}
+
+// 去重保留首个结果行，扫描状态跟着保留。
+func TestDeduplicateKeepsFirstScanResult(t *testing.T) {
+	s := NewServer()
+	if rr := uploadFile(t, s, "dup.m3u", dupURLM3U); rr.Code != http.StatusOK {
+		t.Fatalf("上传失败: %d", rr.Code)
+	}
+
+	// 标记首行已有扫描结果
+	s.resultsMutex.Lock()
+	s.results[0].StreamInfo = &ffprobe.StreamInfo{Available: true}
+	s.resultsMutex.Unlock()
+
+	rr := postJSON(t, s, "/api/deduplicate", `{}`)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("期望 200, 实际 %d, body=%q", rr.Code, rr.Body.String())
+	}
+	m := decodeBody(t, rr)
+	if m["count"] != float64(1) || m["remaining"] != float64(1) {
+		t.Fatalf("期望去重 1 条、剩 1 条, 实际 %v", m)
+	}
+
+	rr = doAPI(t, s, http.MethodGet, "/api/results", nil, "")
+	results := decodeBody(t, rr)["results"].([]interface{})
+	if len(results) != 1 {
+		t.Fatalf("期望剩 1 行, 实际 %d", len(results))
+	}
+	si := results[0].(map[string]interface{})["stream_info"]
+	if si == nil || !si.(map[string]interface{})["available"].(bool) {
+		t.Error("去重应保留首个结果的扫描状态")
+	}
+}
+
+// 换播放列表后旧 EPG 不应继续生效。
+func TestLoadPlaylistResetsEPG(t *testing.T) {
+	s := NewServer()
+	s.resultsMutex.Lock()
+	s.epgData = &epg.EPG{}
+	s.resultsMutex.Unlock()
+
+	if rr := uploadFile(t, s, "new.m3u", testM3U); rr.Code != http.StatusOK {
+		t.Fatalf("上传失败: %d", rr.Code)
+	}
+
+	s.resultsMutex.RLock()
+	hasEPG := s.epgData != nil
+	s.resultsMutex.RUnlock()
+	if hasEPG {
+		t.Error("换列表后应清空旧 EPG")
 	}
 }

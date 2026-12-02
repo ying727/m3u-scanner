@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -23,6 +22,7 @@ import (
 
 	"m3u-scanner/internal/epg"
 	"m3u-scanner/internal/ffprobe"
+	"m3u-scanner/internal/netutil"
 	"m3u-scanner/internal/parser"
 	"m3u-scanner/internal/scanner"
 )
@@ -40,6 +40,10 @@ type Server struct {
 	scanning   bool
 	scanMutex  sync.Mutex
 	cancelFunc context.CancelFunc
+
+	// scanGen 是播放列表代际号：每次 loadPlaylist 递增。扫描启动时记录
+	// 自己的代际，写入结果前校验，防止旧列表的扫描结果串写到新列表。
+	scanGen uint64
 
 	progress scanner.ScanProgress
 
@@ -212,7 +216,10 @@ func (s *Server) loadResults() {
 	s.results = loaded.Results
 	s.resultIndex = make(map[string]int, len(loaded.Results))
 	for i, r := range loaded.Results {
-		s.resultIndex[r.Channel.URL] = i
+		// 与 loadPlaylist 一致：重复 URL 只记首个出现位置
+		if _, exists := s.resultIndex[r.Channel.URL]; !exists {
+			s.resultIndex[r.Channel.URL] = i
+		}
 	}
 	s.lastScanTime = loaded.EndTime
 	s.resultsMutex.Unlock()
@@ -248,7 +255,26 @@ func (s *Server) handler() http.Handler {
 	// Static files
 	mux.HandleFunc("/", s.handleStatic)
 
-	return mux
+	// Reject cross-origin requests while leaving non-browser requests (no Origin) unaffected.
+	return sameOriginGuard(mux)
+}
+
+// sameOriginGuard rejects requests that carry an Origin header not matching
+// the request Host, mitigating cross-site request forgery against the local
+// API. Same-origin requests either omit Origin (GET navigation) or echo the
+// request host back.
+func sameOriginGuard(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if origin := r.Header.Get("Origin"); origin != "" {
+			u, err := url.Parse(origin)
+			if err != nil || u.Host == "" || u.Host != r.Host ||
+				(u.Scheme != "http" && u.Scheme != "https") {
+				http.Error(w, "cross-origin request rejected", http.StatusForbidden)
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // Run starts the web server
@@ -267,7 +293,15 @@ func (s *Server) Run(port int) error {
 		openBrowser(appURL)
 	}()
 
-	return http.ListenAndServe(addr, s.handler())
+	srv := &http.Server{
+		Addr:    addr,
+		Handler: s.handler(),
+		// 不设 WriteTimeout：SSE (/api/events) 需要无限期保持写连接
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       5 * time.Minute, // 容纳大文件上传
+		IdleTimeout:       2 * time.Minute,
+	}
+	return srv.ListenAndServe()
 }
 
 func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
@@ -355,7 +389,7 @@ func (s *Server) handleLoadURL(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, "无效请求", http.StatusBadRequest)
 		return
 	}
-	if !isAllowedURL(req.URL) {
+	if !netutil.IsAllowedURL(req.URL) {
 		jsonError(w, "URL 不合法（仅支持公网 http/https）", http.StatusBadRequest)
 		return
 	}
@@ -378,15 +412,30 @@ func (s *Server) handleLoadURL(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) loadPlaylist(playlist *parser.M3UPlaylist) {
+	// 换列表意味着旧扫描的结果无处安放：先取消进行中的扫描，
+	// runScan 的代际校验会丢弃残留结果。
+	s.scanMutex.Lock()
+	if s.cancelFunc != nil {
+		s.cancelFunc()
+	}
+	s.scanMutex.Unlock()
+
 	s.resultsMutex.Lock()
+	s.scanGen++
+	gen := s.scanGen
 	s.playlist = playlist
 	s.results = make([]scanner.ScanResult, len(playlist.Channels))
 	s.resultIndex = make(map[string]int, len(playlist.Channels))
 	for i, ch := range playlist.Channels {
+		// IPTV 列表存在重复 URL：首个出现者占用索引，与去重“保留首个”一致
+		if _, exists := s.resultIndex[ch.URL]; !exists {
+			s.resultIndex[ch.URL] = i
+		}
 		s.results[i] = scanner.ScanResult{Channel: ch}
-		s.resultIndex[ch.URL] = i
 	}
 	s.progress = scanner.ScanProgress{Total: len(playlist.Channels)}
+	// 旧列表的 EPG 不能再被新列表的频道查询到
+	s.epgData = nil
 	s.resultsMutex.Unlock()
 
 	s.thumbMutex.Lock()
@@ -402,6 +451,11 @@ func (s *Server) loadPlaylist(playlist *parser.M3UPlaylist) {
 				return
 			}
 			s.resultsMutex.Lock()
+			// 期间又换了列表的话，本次结果作废
+			if s.scanGen != gen {
+				s.resultsMutex.Unlock()
+				return
+			}
 			s.epgData = epgData
 			s.resultsMutex.Unlock()
 			s.broadcast("epg_loaded")
@@ -467,11 +521,15 @@ func (s *Server) handleStartScan(w http.ResponseWriter, r *http.Request) {
 	s.scanning = true
 	s.scanMutex.Unlock()
 
-	go s.runScan(ctx, playlist)
+	s.resultsMutex.RLock()
+	gen := s.scanGen
+	s.resultsMutex.RUnlock()
+
+	go s.runScan(ctx, playlist, gen)
 	jsonResponse(w, map[string]bool{"success": true})
 }
 
-func (s *Server) runScan(ctx context.Context, playlist *parser.M3UPlaylist) {
+func (s *Server) runScan(ctx context.Context, playlist *parser.M3UPlaylist, gen uint64) {
 	defer func() {
 		s.scanMutex.Lock()
 		s.scanning = false
@@ -515,7 +573,10 @@ func (s *Server) runScan(ctx context.Context, playlist *parser.M3UPlaylist) {
 				continue
 			}
 			s.resultsMutex.Lock()
-			s.progress = p
+			// 列表已切换则丢弃过期进度
+			if s.scanGen == gen {
+				s.progress = p
+			}
 			s.resultsMutex.Unlock()
 			s.broadcast("progress")
 		case result, ok := <-resultCh:
@@ -527,24 +588,26 @@ func (s *Server) runScan(ctx context.Context, playlist *parser.M3UPlaylist) {
 			// URLs are not unique in IPTV playlists. Prefer the first still
 			// unscanned row with the same URL/name, then fall back to the legacy
 			// URL index for persisted data.
-			idx := -1
-			for i := range s.results {
-				if s.results[i].Channel.URL == result.Channel.URL &&
-					s.results[i].Channel.Name == result.Channel.Name &&
-					s.results[i].StreamInfo == nil {
-					idx = i
-					break
+			if s.scanGen == gen {
+				idx := -1
+				for i := range s.results {
+					if s.results[i].Channel.URL == result.Channel.URL &&
+						s.results[i].Channel.Name == result.Channel.Name &&
+						s.results[i].StreamInfo == nil {
+						idx = i
+						break
+					}
 				}
-			}
-			if idx < 0 {
-				var found bool
-				idx, found = s.resultIndex[result.Channel.URL]
-				if !found {
-					idx = -1
+				if idx < 0 {
+					var found bool
+					idx, found = s.resultIndex[result.Channel.URL]
+					if !found {
+						idx = -1
+					}
 				}
-			}
-			if idx >= 0 && idx < len(s.results) {
-				s.results[idx] = result
+				if idx >= 0 && idx < len(s.results) {
+					s.results[idx] = result
+				}
 			}
 			s.resultsMutex.Unlock()
 		}
@@ -554,10 +617,15 @@ func (s *Server) runScan(ctx context.Context, playlist *parser.M3UPlaylist) {
 		log.Printf("scan error: %v", err)
 	}
 
-	s.resultsMutex.Lock()
-	s.lastScanTime = time.Now()
-	s.resultsMutex.Unlock()
-	s.saveResults()
+	s.resultsMutex.RLock()
+	stale := s.scanGen != gen
+	s.resultsMutex.RUnlock()
+	if !stale {
+		s.resultsMutex.Lock()
+		s.lastScanTime = time.Now()
+		s.resultsMutex.Unlock()
+		s.saveResults()
+	}
 }
 
 func (s *Server) handleStopScan(w http.ResponseWriter, r *http.Request) {
@@ -588,10 +656,16 @@ func (s *Server) handleScanSingle(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, "需要URL参数", http.StatusBadRequest)
 		return
 	}
+	// Enforce the same outbound URL check as /api/load-url.
+	if !netutil.IsAllowedURL(req.URL) {
+		jsonError(w, "URL 不合法（仅支持公网 http/https）", http.StatusBadRequest)
+		return
+	}
 
 	s.resultsMutex.RLock()
 	timeout := s.settings.Timeout
 	quickCheck := s.settings.QuickCheck
+	userAgent := s.settings.UserAgent
 	s.resultsMutex.RUnlock()
 
 	if timeout <= 0 {
@@ -600,7 +674,7 @@ func (s *Server) handleScanSingle(w http.ResponseWriter, r *http.Request) {
 
 	var streamInfo *ffprobe.StreamInfo
 	if quickCheck {
-		ok, responseTime, err := ffprobe.CheckAvailability(req.URL, time.Duration(timeout)*time.Second)
+		ok, responseTime, err := ffprobe.CheckAvailability(req.URL, time.Duration(timeout)*time.Second, userAgent)
 		streamInfo = &ffprobe.StreamInfo{
 			Available:    ok,
 			ResponseTime: responseTime,
@@ -610,13 +684,16 @@ func (s *Server) handleScanSingle(w http.ResponseWriter, r *http.Request) {
 			streamInfo.ErrorType = ffprobe.ClassifyError(err)
 		}
 	} else {
-		streamInfo = ffprobe.Probe(req.URL, time.Duration(timeout)*time.Second)
+		streamInfo = ffprobe.ProbeWithUA(req.URL, time.Duration(timeout)*time.Second, userAgent)
 	}
 
 	s.resultsMutex.Lock()
-	if i, ok := s.resultIndex[req.URL]; ok {
-		s.results[i].StreamInfo = streamInfo
-		s.results[i].ScannedAt = time.Now()
+	// IPTV 列表常有重复 URL：它们指向同一路流，扫描结果应写入所有匹配行
+	for i := range s.results {
+		if s.results[i].Channel.URL == req.URL {
+			s.results[i].StreamInfo = streamInfo
+			s.results[i].ScannedAt = time.Now()
+		}
 	}
 	s.resultsMutex.Unlock()
 
@@ -672,7 +749,11 @@ func (s *Server) handleScanFailed(w http.ResponseWriter, r *http.Request) {
 	s.scanning = true
 	s.scanMutex.Unlock()
 
-	go s.runScan(ctx, filteredPlaylist)
+	s.resultsMutex.RLock()
+	gen := s.scanGen
+	s.resultsMutex.RUnlock()
+
+	go s.runScan(ctx, filteredPlaylist, gen)
 	jsonResponse(w, map[string]interface{}{"success": true, "count": len(channels)})
 }
 
@@ -685,6 +766,7 @@ func (s *Server) handleClearResults(w http.ResponseWriter, r *http.Request) {
 	s.results = make([]scanner.ScanResult, 0)
 	s.resultIndex = make(map[string]int)
 	s.lastScanTime = time.Time{}
+	s.progress = scanner.ScanProgress{}
 	s.resultsMutex.Unlock()
 
 	_ = os.Remove(s.resultsPath)
@@ -694,8 +776,7 @@ func (s *Server) handleClearResults(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleResults(w http.ResponseWriter, r *http.Request) {
 	s.resultsMutex.RLock()
-	// 用空切片而不是 nil 打底：结果为空时前端拿到 [] 而不是 null，
-	// 不然 app.js 里 results.forEach 会直接炸
+	// Always encode an empty slice as [] rather than null.
 	results := append([]scanner.ScanResult{}, s.results...)
 	progress := s.progress
 	lastScanTime := s.lastScanTime
@@ -842,9 +923,9 @@ func (s *Server) handleRename(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.resultsMutex.Lock()
-	defer s.resultsMutex.Unlock()
 
 	if s.playlist == nil {
+		s.resultsMutex.Unlock()
 		jsonError(w, "没有加载播放列表", http.StatusBadRequest)
 		return
 	}
@@ -856,6 +937,7 @@ func (s *Server) handleRename(w http.ResponseWriter, r *http.Request) {
 	if req.UseRegex {
 		re, err = regexp.Compile(req.Find)
 		if err != nil {
+			s.resultsMutex.Unlock()
 			jsonError(w, "Invalid regex pattern: "+err.Error(), http.StatusBadRequest)
 			return
 		}
@@ -873,13 +955,17 @@ func (s *Server) handleRename(w http.ResponseWriter, r *http.Request) {
 
 		if oldName != newName {
 			s.playlist.Channels[i].Name = newName
-			// Sync with results if exist
-			if idx, ok := s.resultIndex[s.playlist.Channels[i].URL]; ok {
-				s.results[idx].Channel.Name = newName
+			// results[i] 与 playlist.Channels[i] 索引对齐（loadPlaylist/handleDeduplicate
+			// 都按索引重建），改名按索引同步，不会把同 URL 其他频道的名字覆盖掉
+			if i < len(s.results) {
+				s.results[i].Channel.Name = newName
 			}
 			count++
 		}
 	}
+	s.resultsMutex.Unlock()
+
+	s.saveResults()
 
 	jsonResponse(w, map[string]interface{}{
 		"success": true,
@@ -894,9 +980,9 @@ func (s *Server) handleDeduplicate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.resultsMutex.Lock()
-	defer s.resultsMutex.Unlock()
 
 	if s.playlist == nil {
+		s.resultsMutex.Unlock()
 		jsonError(w, "没有加载播放列表", http.StatusBadRequest)
 		return
 	}
@@ -923,6 +1009,10 @@ func (s *Server) handleDeduplicate(w http.ResponseWriter, r *http.Request) {
 		// Update progress total
 		s.progress.Total = len(s.playlist.Channels)
 	}
+	s.resultsMutex.Unlock()
+
+	// 与单次扫描/清空结果保持一致：内存变更落盘
+	s.saveResults()
 
 	jsonResponse(w, map[string]interface{}{
 		"success":   true,
@@ -939,6 +1029,12 @@ func (s *Server) handlePlay(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, "需要URL参数", http.StatusBadRequest)
 		return
 	}
+	// 仅允许公网 http/https：该地址会被交给外部播放器或系统默认处理程序，
+	// 限制协议可避免 file:// 等任意 scheme 被拉起
+	if !netutil.IsAllowedURL(streamURL) {
+		jsonError(w, "URL 不合法（仅支持公网 http/https）", http.StatusBadRequest)
+		return
+	}
 
 	var cmd *exec.Cmd
 	var err error
@@ -946,11 +1042,13 @@ func (s *Server) handlePlay(w http.ResponseWriter, r *http.Request) {
 	switch player {
 	case "potplayer":
 		if runtime.GOOS == "windows" {
-			cmd = exec.Command("cmd", "/c", "start", "", "potplayer://"+streamURL)
+			// 用 rundll32 的 FileProtocolHandler 调起自定义 scheme，
+			// 不经过 cmd.exe 解析，URL 中的元字符无法注入命令行
+			cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", "potplayer://"+streamURL)
 		}
 	case "vlc":
 		if runtime.GOOS == "windows" {
-			cmd = exec.Command("cmd", "/c", "start", "", "vlc://"+streamURL)
+			cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", "vlc://"+streamURL)
 		} else if runtime.GOOS == "darwin" {
 			cmd = exec.Command("open", "-a", "VLC", streamURL)
 		} else {
@@ -968,11 +1066,12 @@ func (s *Server) handlePlay(w http.ResponseWriter, r *http.Request) {
 		cmd = exec.Command("open", "infuse://x-callback-url/play?url="+streamURL)
 	case "mxplayer":
 		if runtime.GOOS == "windows" {
-			cmd = exec.Command("cmd", "/c", "start", "", "intent://"+streamURL+"#Intent;package=com.mxtech.videoplayer.ad;end")
+			cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler",
+				"intent://"+streamURL+"#Intent;package=com.mxtech.videoplayer.ad;end")
 		}
 	case "kodi":
 		if runtime.GOOS == "windows" {
-			cmd = exec.Command("cmd", "/c", "start", "", "kodi://"+streamURL)
+			cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", "kodi://"+streamURL)
 		} else {
 			cmd = exec.Command("kodi", streamURL)
 		}
@@ -986,7 +1085,7 @@ func (s *Server) handlePlay(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			if cmd == nil {
-				cmd = exec.Command("cmd", "/c", "start", "", streamURL)
+				cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", streamURL)
 			}
 		case "darwin":
 			cmd = exec.Command("open", streamURL)
@@ -1015,7 +1114,7 @@ func (s *Server) handleThumbnail(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, "需要URL参数", http.StatusBadRequest)
 		return
 	}
-	if !isAllowedURL(streamURL) {
+	if !netutil.IsAllowedURL(streamURL) {
 		jsonError(w, "URL 不合法", http.StatusBadRequest)
 		return
 	}
@@ -1057,10 +1156,11 @@ func (s *Server) generateThumbnail(streamURL string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	if !ffprobe.AcquireSemaphore(ctx) {
+	release, ok := ffprobe.AcquireSemaphore(ctx)
+	if !ok {
 		return "", ctx.Err()
 	}
-	defer ffprobe.ReleaseSemaphore()
+	defer release()
 
 	cmd := exec.CommandContext(ctx, ffmpegPath,
 		"-i", streamURL,
@@ -1091,7 +1191,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "需要URL参数", http.StatusBadRequest)
 		return
 	}
-	if !isAllowedURL(streamURL) {
+	if !netutil.IsAllowedURL(streamURL) {
 		http.Error(w, "URL 不合法", http.StatusBadRequest)
 		return
 	}
@@ -1109,15 +1209,8 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	var err error
 	maxRetries := 2
 	for attempt := 0; attempt <= maxRetries; attempt++ {
-		client := &http.Client{
-			Timeout: 30 * time.Second,
-			CheckRedirect: func(next *http.Request, _ []*http.Request) error {
-				if !isAllowedURL(next.URL.String()) {
-					return fmt.Errorf("redirect target is not allowed")
-				}
-				return nil
-			},
-		}
+		// 拨号时固定本次解析的 IP 并拒绝私网地址，防止 DNS 重绑定绕过校验
+		client := netutil.NewSafeClient(30 * time.Second)
 		req, reqErr := http.NewRequest("GET", streamURL, nil)
 		if reqErr != nil {
 			http.Error(w, reqErr.Error(), http.StatusInternalServerError)
@@ -1446,47 +1539,4 @@ func getFFmpegPath() string {
 	}
 
 	return name
-}
-
-func isHTTPURL(raw string) bool {
-	u, err := url.Parse(raw)
-	if err != nil {
-		return false
-	}
-	return u.Scheme == "http" || u.Scheme == "https"
-}
-
-// isAllowedURL checks that the URL is http(s) and does not point to a private/internal IP
-func isAllowedURL(raw string) bool {
-	if !isHTTPURL(raw) {
-		return false
-	}
-	u, err := url.Parse(raw)
-	if err != nil {
-		return false
-	}
-	host := u.Hostname()
-	if host == "" {
-		return false
-	}
-	// Check if it's an IP literal
-	if ip := net.ParseIP(host); ip != nil {
-		return !isPrivateIP(ip)
-	}
-	// For hostnames, resolve and check all IPs
-	ips, err := net.LookupIP(host)
-	if err != nil || len(ips) == 0 {
-		return false
-	}
-	for _, ip := range ips {
-		if isPrivateIP(ip) {
-			return false
-		}
-	}
-	return true
-}
-
-func isPrivateIP(ip net.IP) bool {
-	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
-		ip.IsLinkLocalMulticast() || ip.IsUnspecified()
 }

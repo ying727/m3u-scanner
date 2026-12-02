@@ -5,7 +5,13 @@ let selectedChannelUrl = '';  // Track by URL instead of index
 let scanning = false;
 let currentStreamUrl = '';
 let hls = null;
-let favorites = JSON.parse(localStorage.getItem('m3u-scanner-favorites') || '[]');
+let favorites = [];
+try {
+    const storedFavorites = JSON.parse(localStorage.getItem('m3u-scanner-favorites') || '[]');
+    if (Array.isArray(storedFavorites)) favorites = storedFavorites;
+} catch (e) {
+    console.warn('收藏列表解析失败，已重置', e);
+}
 let refreshTimer = null;
 let refreshInFlight = false;
 let refreshQueued = false;
@@ -1018,7 +1024,7 @@ function showStatsModal() {
                 ${sortedRes.map(([res, count]) => {
                     const pct = (count / safeAvailable * 100).toFixed(1);
                     return `<div class="stats-bar-row">
-                        <span class="stats-bar-label">${res}</span>
+                        <span class="stats-bar-label">${escapeHtml(res)}</span>
                         <div class="stats-bar-container">
                             <div class="stats-bar-fill" style="width: ${pct}%"></div>
                         </div>
@@ -1036,7 +1042,7 @@ function showStatsModal() {
                 ${sortedCodecs.map(([codec, count]) => {
                     const pct = (count / safeAvailable * 100).toFixed(1);
                     return `<div class="stats-bar-row">
-                        <span class="stats-bar-label">${codec}</span>
+                        <span class="stats-bar-label">${escapeHtml(codec)}</span>
                         <div class="stats-bar-container">
                             <div class="stats-bar-fill" style="width: ${pct}%"></div>
                         </div>

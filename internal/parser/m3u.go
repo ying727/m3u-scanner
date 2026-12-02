@@ -9,6 +9,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"m3u-scanner/internal/netutil"
 )
 
 // Channel represents a single channel/stream entry in M3U
@@ -39,7 +41,7 @@ func (p *M3UPlaylist) DeduplicateChannels() int {
 	duplicates := 0
 
 	for _, ch := range p.Channels {
-		// Normalize URL to handle trailing slashes or basic differences
+		// 仅做首尾空白归一化；URL 字面完全一致（不含空白差异）才视为重复
 		urlKey := strings.TrimSpace(ch.URL)
 
 		if !seen[urlKey] {
@@ -75,11 +77,12 @@ func ParseURL(url string) (*M3UPlaylist, error) {
 	return ParseURLWithUA(url, "")
 }
 
-// ParseURLWithUA parses an M3U file from a URL with custom User-Agent
+// ParseURLWithUA parses an M3U file from a URL with custom User-Agent.
+// Uses a dial-time SSRF-safe client: DNS is resolved per connection and
+// private/loopback targets are refused, closing the rebinding window
+// between upstream URL validation and the actual request.
 func ParseURLWithUA(url, userAgent string) (*M3UPlaylist, error) {
-	client := &http.Client{
-		Timeout: 30 * time.Second,
-	}
+	client := netutil.NewSafeClient(30 * time.Second)
 	req, err := http.NewRequest("GET", url, nil)
 	if err != nil {
 		return nil, err

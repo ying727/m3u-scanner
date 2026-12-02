@@ -43,3 +43,15 @@ func TestScanPreCancelledContext(t *testing.T) {
 		t.Fatal("result channel should be closed after cancellation")
 	}
 }
+
+// ScanSync 对空播放列表应正常返回空结果而不是报错。
+func TestScanSyncEmptyPlaylist(t *testing.T) {
+	s := NewScanner(1, time.Second, true, "")
+	res, err := s.ScanSync(context.Background(), &parser.M3UPlaylist{}, nil)
+	if err != nil {
+		t.Fatalf("ScanSync 返回错误: %v", err)
+	}
+	if len(res.Results) != 0 {
+		t.Fatalf("期望 0 条结果, 实际 %d", len(res.Results))
+	}
+}

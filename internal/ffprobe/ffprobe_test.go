@@ -85,7 +85,7 @@ func TestParseStreams(t *testing.T) {
 	}
 
 	formatInfo := &FormatInfo{BitRate: 6000000}
-	video, audio := parseStreams(streams, nil, formatInfo)
+	video, audio := parseStreams(streams, formatInfo)
 
 	if len(video) != 1 {
 		t.Fatalf("expected 1 video stream, got %d", len(video))
@@ -138,7 +138,7 @@ func TestParseStreamsBitrateFallback(t *testing.T) {
 		},
 	}
 	formatInfo := &FormatInfo{BitRate: 10000000}
-	video, _ := parseStreams(streams, nil, formatInfo)
+	video, _ := parseStreams(streams, formatInfo)
 
 	if len(video) != 1 {
 		t.Fatalf("expected 1 video stream, got %d", len(video))
