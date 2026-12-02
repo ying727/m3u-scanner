@@ -3,79 +3,68 @@
 [![CI](https://github.com/ying727/m3u-scanner/actions/workflows/ci.yml/badge.svg)](https://github.com/ying727/m3u-scanner/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/ying727/m3u-scanner?display_name=tag)](https://github.com/ying727/m3u-scanner/releases)
 
-M3U/M3U8 播放列表扫描与管理工具，提供现代化 Web 界面。
+一个用 Go 写的 IPTV（M3U / M3U8）播放列表检测工具，前端静态资源通过 `embed` 打进单个可执行文件，运行时在本地起一个 Web 界面操作。
+
+网上找的直播源列表通常大半播不了，一个个扔播放器里试太慢，所以写了这个工具批量过一遍：看哪些能连、分辨率和编码是什么、顺带查 EPG 节目单，最后把能用的导出来。
 
 ## 功能
 
-- 从本地文件或远程 URL 导入 M3U/M3U8 播放列表
-- 并发检测频道可用性，支持可调节并发数与超时时间
-- 使用 FFprobe 分析视频编码、码率、分辨率和音频流信息
-- 为可用频道生成预览缩略图
-- 内置 Web 播放器、HLS 代理和第三方播放器调用
-- 支持按名称、分组搜索和过滤，并可导出有效频道
-- 支持 XMLTV 格式 EPG 节目单
-- User-Agent、超时和扫描并发设置持久化保存
+- 从本地文件或 URL 导入 M3U / M3U8 列表
+- 并发检测可用性，可调并发数、超时时间、User-Agent，支持快速检测和失败重扫
+- 调用 `ffprobe` / `ffmpeg` 提取编码、分辨率、帧率、HDR / Atmos 标识，采样估算码率，并截取预览图
+- 内置网页播放器（`hls.js`），直连失败自动走本地 `/api/stream` 代理；也可直接拉起 PotPlayer、VLC、MPV、IINA 等本地播放器
+- 支持按分组、分辨率、名称筛选，批量正则重命名、URL 去重，导出 M3U / JSON / CSV
+- 支持 XMLTV（`.xml` / `.gz`）EPG 节目单
 
-## 快速开始
+## 使用
 
-可以从 [Releases](https://github.com/ying727/m3u-scanner/releases) 下载对应平台的程序，或自行编译。
-
-### 编译
-
-项目使用 Go 编写，编译时不强制依赖 C 编译器：
+可以直接从 [Releases](https://github.com/ying727/m3u-scanner/releases) 下载对应平台的可执行文件，或者自己编译（Go 1.21+，纯 Go 无 CGO 依赖）：
 
 ```bash
-go build -o m3u-scanner.exe .
+go build -o m3u-scanner .
+./m3u-scanner            # 默认监听 127.0.0.1:8080 并打开浏览器
+./m3u-scanner -port 9000
 ```
 
-### 启动
+### FFmpeg / FFprobe（可选）
+
+不装 `ffprobe` / `ffmpeg` 时，列表解析、导出和网页代理播放都能用；需要探流信息和截图时需要安装 FFmpeg。
 
 ```bash
-# 默认使用 8080 端口
-./m3u-scanner.exe
-
-# 指定端口
-./m3u-scanner.exe -port 9000
+brew install ffmpeg       # macOS
+sudo apt install ffmpeg   # Debian / Ubuntu
+scoop install ffmpeg      # Windows
 ```
 
-启动后打开 <http://localhost:8080>。服务默认仅监听本机地址。
+查找顺序：`M3U_SCANNER_FFPROBE` 环境变量 → 程序所在目录 → 当前工作目录 → 系统 `PATH`（`ffmpeg` 查找逻辑相同，不含环境变量）。
 
-## FFmpeg/FFprobe（可选）
+## 实现细节
 
-基础连通性检测和代理功能不强制依赖外部工具。若需要获取详细视频流信息或生成缩略图，请安装 FFmpeg（包含 `ffmpeg` 与 `ffprobe`），并确保命令位于系统 `PATH` 中，或与程序放在同一目录。
+- 并发与子进程控制：扫描器与 `ffprobe` / `ffmpeg` 共用信号量限制并发进程数，避免大列表一次性拉起过多外部进程；调整并发度重建信号量时，已获取的令牌通过闭包归还到原 channel。每次探测用 `exec.CommandContext` 绑定超时，并加上 `-analyzeduration 1000000 -probesize 1000000` 防止直播流挂死。
+- 码率采样与 UA 回退：部分直播流头部没有 `bit_rate`，会在探测后额外采样一段视频 packet（`-read_intervals %+2`），根据总字节数与 PTS 跨度估算码率，并用包大小变异系数（`stdDev / mean`）区分 CBR / ABR / VBR。未指定 User-Agent 且默认探测失败时，会依次用内置浏览器和播放器 UA 重试。
+- HLS 代理重写：`/api/stream` 转发上游流并补上 `Access-Control-Allow-Origin: *`，遇到 `.m3u8` 会逐行把分片地址和 `#EXT-X-KEY` 中的 `URI` 改写成 `/api/stream?url=...`，并剥掉上游 `Content-Length` 按重写后的正文重算长度，避免播放器按原长度截断。
+- 安全边界：HTTP 服务默认只绑 `127.0.0.1`，并通过 `Origin` 校验拒绝跨站请求；所有出站端点先由 `netutil.IsAllowedURL` 过滤非 `http/https` 协议及私网、回环、链路本地地址，实际发请求走 `netutil.NewSafeClient` 在拨号阶段二次解析校验并直连该 IP，避免 DNS 重绑定；Windows 调起外部播放器使用 `rundll32 url.dll,FileProtocolHandler`，不经由 `cmd.exe`。
+
+## 目录说明
+
+```text
+main.go                  程序入口
+internal/parser/         M3U / M3U8 解析与去重
+internal/scanner/        并发扫描调度
+internal/ffprobe/        ffprobe / ffmpeg 调用与流信息解析
+internal/epg/            XMLTV 节目单解析
+internal/netutil/        出站 URL 校验与拨号期 SSRF 防护客户端
+internal/ui/             HTTP 服务、HLS 代理、embed 静态页面 (static/)
+example.m3u              测试用列表样例
+```
+
+## 测试
 
 ```bash
-# macOS
-brew install ffmpeg
-
-# Debian/Ubuntu
-sudo apt install ffmpeg
-
-# Fedora
-sudo dnf install ffmpeg
+go test ./...
+go test -race ./...
 ```
 
-## 使用指南
+## 协议
 
-1. 点击工具栏中的“打开文件”或“打开 URL”导入播放列表。
-2. 点击“开始扫描”检测频道；频道较多时可启用快速检测模式。
-3. 点击频道查看连通状态、缩略图、流参数和 EPG 信息。
-4. 点击“播放”在浏览器内预览，或调用 PotPlayer、VLC、IINA 等本地播放器。
-5. 扫描完成后点击“导出”，生成仅包含有效频道的新 M3U 文件。
-
-## 常见问题
-
-- 某些频道需要特定的 `Referer` 或 `User-Agent`，可在“设置”中调整 User-Agent。
-- 扫描超时较多时，可降低并发数并适当增加超时时间。
-- EPG 设置中填入 XMLTV 链接（支持 `.xml` 和 `.gz`），程序会自动解析。
-- 缩略图无法生成时，请确认 `ffmpeg` 命令可执行。
-
-## 许可证
-
-MIT License
-
-## 开发与发布
-
-Pull Request 和推送到 `main` 时，GitHub Actions 会自动执行格式检查、静态检查、race test 和跨平台编译。
-
-推送形如 `v1.0.0` 的 tag 后，会自动构建 Windows、Linux 和 macOS 的 amd64/arm64 程序，生成 SHA-256 校验文件并发布 GitHub Release。贡献说明见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+[MIT](LICENSE)
